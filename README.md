@@ -28,10 +28,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build and push images
+        id: build
         env:
           REGISTRY_TOKEN: ${{ secrets.BREAKWATER_REGISTRY_TOKEN }} # a vtok_ token
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "$REGISTRY_TOKEN" | docker login registry.breakwaterapp.com -u token --password-stdin
           docker build -t "registry.breakwaterapp.com/acme/api:$VERSION" .
           docker push "registry.breakwaterapp.com/acme/api:$VERSION"
@@ -42,10 +44,10 @@ jobs:
         with:
           token: ${{ secrets.BREAKWATER_API_TOKEN }} # a vapi_ token with the write scope
           product-id: prod_abc123
-          version: ${{ github.ref_name }}
+          version: ${{ steps.build.outputs.version }}
           notes-file: CHANGELOG.md
           images: |
-            api:${{ github.ref_name }}
+            api:${{ steps.build.outputs.version }}
           external-images: |
             postgres:16.4
           files: |
@@ -55,7 +57,7 @@ jobs:
       - run: echo "Published ${{ steps.breakwater.outputs.version }} at ${{ steps.breakwater.outputs.url }}"
 ```
 
-Adjust the registry host, login user and image name to what your Breakwater registry settings show. `images` entries must already be pushed, so run the push step first. `version` here would be `v1.2.3` (the tag name); use `${{ github.ref_name }}` as is, or strip the `v` as in the build step if your releases are numbered without it.
+Adjust the registry host, login user and image name to what your Breakwater registry settings show. `images` entries must already be pushed, so run the push step first, and use the same tag in both places (here the tag name without its `v`).
 
 ## Inputs
 
