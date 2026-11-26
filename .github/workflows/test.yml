@@ -1,0 +1,149 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      CLI_TAG: v9.9.9-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shellcheck the scripts
+        if: runner.os == 'Linux'
+        run: shellcheck scripts/*.sh test/*.sh
+
+      # The CLI release that contains `vendor releases create` is not tagged
+      # yet, so build the CLI from source and serve it as a local fake
+      # release (archive + checksums.txt in the goreleaser layout). That
+      # exercises the action's download, checksum and extract path for real;
+      # only the GitHub URL is swapped for a local directory.
+      - uses: actions/checkout@v4
+        with:
+          repository: stympy/breakwater-cli
+          path: breakwater-cli
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: breakwater-cli/go.mod
+          cache-dependency-path: breakwater-cli/go.sum
+      - name: Build the CLI and make a fake release
+        run: |
+          (cd breakwater-cli && go build -o "$RUNNER_TEMP/breakwater" ./cmd/breakwater)
+          test/make-fake-release.sh "$RUNNER_TEMP/release" "$CLI_TAG" "$RUNNER_TEMP/breakwater"
+          echo "BREAKWATER_CLI_DOWNLOAD_BASE=file://$RUNNER_TEMP/release" >> "$GITHUB_ENV"
+
+      - name: Install rejects a tampered archive
+        run: |
+          cp -R "$RUNNER_TEMP/release" "$RUNNER_TEMP/tampered"
+          printf 'x' >> "$RUNNER_TEMP"/tampered/*.tar.gz
+          if BREAKWATER_CLI_DOWNLOAD_BASE="file://$RUNNER_TEMP/tampered" \
+             scripts/install-cli.sh "$CLI_TAG" "$RUNNER_TEMP/tampered-bin" 2> err.txt; then
+            echo "install should have failed"; exit 1
+          fi
+          grep -q "Checksum mismatch" err.txt
+
+      - name: Install rejects a missing release
+        run: |
+          if BREAKWATER_CLI_DOWNLOAD_BASE="file://$RUNNER_TEMP/nothing" \
+             scripts/install-cli.sh "$CLI_TAG" "$RUNNER_TEMP/none-bin" 2> err.txt; then
+            echo "install should have failed"; exit 1
+          fi
+          grep -q "Could not download" err.txt
+
+      - name: Start the fake API
+        run: |
+          echo "# Release notes" > notes.md
+          echo "compose" > compose.yaml
+          python3 test/fake_api.py 18080 "$RUNNER_TEMP/requests.jsonl" &
+          for _ in $(seq 20); do curl -s http://127.0.0.1:18080/ >/dev/null && break; sleep 0.5; done
+
+      - name: Publish with the action
+        id: publish
+        uses: ./
+        with:
+          token: vapi_testtoken
+          product-id: prod_test
+          version: 1.2.3
+          cli-version: ${{ env.CLI_TAG }}
+          host: http://127.0.0.1:18080
+          notes-file: notes.md
+          images: |
+            api:1.2.3
+          external-images: postgres:16.4
+          files: |
+            compose.yaml
+            ./notes.md=NOTES.md
+
+      - name: Check the outputs and what the CLI sent
+        env:
+          VERSION_OUT: ${{ steps.publish.outputs.version }}
+          URL_OUT: ${{ steps.publish.outputs.url }}
+        run: |
+          test "$VERSION_OUT" = "1.2.3"
+          test "$URL_OUT" = "http://127.0.0.1:18080/vendor/products/prod_test/releases/1.2.3"
+          python3 - "$RUNNER_TEMP/requests.jsonl" <<'PY'
+          import json, sys
+          rel = json.loads(open(sys.argv[1]).readline())["release"]
+          assert rel["version"] == "1.2.3", rel
+          assert rel["notes"].startswith("# Release notes"), rel
+          assert {"repository_id": "repo_api", "tag": "1.2.3"} in rel["images"], rel
+          assert {"external": "postgres:16.4"} in rel["images"], rel
+          assert sorted(f["name"] for f in rel["files"]) == ["NOTES.md", "compose.yaml"], rel
+          PY
+
+      - name: Publish with inline notes and only the required inputs
+        id: minimal
+        uses: ./
+        with:
+          token: vapi_testtoken
+          product-id: prod_test
+          version: 1.2.4
+          cli-version: ${{ env.CLI_TAG }}
+          host: http://127.0.0.1:18080
+          notes: Inline notes
+      - name: Check the minimal run
+        env:
+          VERSION_OUT: ${{ steps.minimal.outputs.version }}
+        run: test "$VERSION_OUT" = "1.2.4"
+
+      - name: A bad token fails the step with the API's error
+        id: badtoken
+        continue-on-error: true
+        uses: ./
+        with:
+          token: vapi_wrong
+          product-id: prod_test
+          version: 1.2.5
+          cli-version: ${{ env.CLI_TAG }}
+          host: http://127.0.0.1:18080
+      - name: Check the bad token failed
+        env:
+          OUTCOME: ${{ steps.badtoken.outcome }}
+        run: test "$OUTCOME" = "failure"
+
+      - name: An API error (duplicate version) fails the step
+        id: duplicate
+        continue-on-error: true
+        uses: ./
+        with:
+          token: vapi_testtoken
+          product-id: prod_test
+          version: 1.0.0-duplicate
+          cli-version: ${{ env.CLI_TAG }}
+          host: http://127.0.0.1:18080
+      - name: Check the duplicate failed
+        env:
+          OUTCOME: ${{ steps.duplicate.outcome }}
+        run: test "$OUTCOME" = "failure"
