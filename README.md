@@ -92,4 +92,6 @@ Adjust the registry host, login user and image name to what your Breakwater regi
 
 `.github/workflows/test.yml` builds the CLI from source, serves it as a local fake release (archive plus `checksums.txt`) so the action's download and checksum path runs for real, and publishes against a small fake API (`test/fake_api.py`). It also checks that a tampered archive and a missing release are rejected, and that API errors fail the step.
 
-Work in progress; see stympy/breakwater-app#187.
+## License
+
+Apache-2.0.
